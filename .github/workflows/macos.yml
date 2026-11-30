@@ -1,0 +1,80 @@
+# Builds the Mac app (one universal app for Apple Silicon and Intel Macs),
+# starts it on a Mac runner to check that it opens, and uploads the .dmg
+# as a workflow artifact. Run it by hand (Actions → macOS → Run workflow);
+# it publishes nothing.
+name: macOS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build dependencies
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - run: npm install
+
+      - name: Build
+        env:
+          # Ad-hoc signature: without one (or with a broken one) Apple Silicon
+          # Macs refuse to start the app ("damaged").
+          APPLE_SIGNING_IDENTITY: "-"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TUNEWIRE_SHARE_URL: https://api.yuhron.site/functions/v1/share
+          TUNEWIRE_LASTFM_KEY: ${{ secrets.TUNEWIRE_LASTFM_KEY }}
+          TUNEWIRE_LASTFM_SECRET: ${{ secrets.TUNEWIRE_LASTFM_SECRET }}
+          TUNEWIRE_SUPABASE_URL: https://api.yuhron.site
+          TUNEWIRE_SUPABASE_ANON_KEY: eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogImFub24iLCAiaXNzIjogInN1cGFiYXNlIiwgImlhdCI6IDE3OTU1MDU2MDYsICJleHAiOiAyMTEwODY1NjA2fQ.zgWVMKkl_IlxemzFY0pu9W-tb8y8aClMjxQo59qQ7wg
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+
+      - name: Check the app
+        run: |
+          set -x
+          b=src-tauri/target/universal-apple-darwin/release/bundle
+          app=$(ls -d "$b"/macos/*.app | head -1)
+          exe="$app/Contents/MacOS/$(defaults read "$PWD/$app/Contents/Info" CFBundleExecutable)"
+          lipo -archs "$exe"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -i signature
+          # Install it the way a person would: from the .dmg into a folder, then start it.
+          dmg=$(ls "$b"/dmg/*.dmg | head -1)
+          hdiutil attach -nobrowse -mountpoint /tmp/twdmg "$dmg"
+          mkdir -p ~/Apps && cp -R /tmp/twdmg/*.app ~/Apps/
+          hdiutil detach /tmp/twdmg
+          inst=$(ls -d ~/Apps/*.app | head -1)
+          codesign --verify --deep --strict "$inst"
+          "$inst/Contents/MacOS/$(basename "$exe")" > run.log 2>&1 &
+          pid=$!
+          sleep 30
+          screencapture -x shot.png || true
+          if ! kill -0 $pid; then echo "::error::The app quit within 30 seconds"; cat run.log; exit 1; fi
+          echo "Still running after 30 s"
+          kill $pid || true
+          cat run.log | tail -50
+          mkdir -p out && cp "$dmg" out/ && cp shot.png run.log out/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tunewire-mac
+          path: |
+            out/
+            run.log
+            shot.png
